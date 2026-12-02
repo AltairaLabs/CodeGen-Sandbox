@@ -3,7 +3,6 @@ package tools
 import (
 	"bufio"
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -17,8 +16,8 @@ const defaultReadLimit = 2000
 // RegisterRead registers the Read tool with the given MCP server.
 func RegisterRead(s ToolAdder, deps *Deps) {
 	tool := mcp.NewTool("Read",
-		mcp.WithDescription("Read a file from the workspace. Returns cat -n style line-numbered text. In multi-workspace mode pass `workspace` to pick one."),
-		mcp.WithString("file_path", mcp.Required(), mcp.Description("Absolute or workspace-relative path.")),
+		mcp.WithDescription(readDescription(deps)),
+		mcp.WithString("file_path", mcp.Required(), mcp.Description(filePathDescription(deps))),
 		mcp.WithNumber("offset", mcp.Description("1-based line to start at (default 1).")),
 		mcp.WithNumber("limit", mcp.Description("Maximum number of lines to return (default 2000).")),
 		withWorkspaceArg(),
@@ -46,6 +45,10 @@ func HandleRead(deps *Deps) func(context.Context, mcp.CallToolRequest) (*mcp.Cal
 			return errRes, nil
 		}
 
+		if res, handled := readAsMedia(deps, abs); handled {
+			return res, nil
+		}
+
 		body, err := readNumbered(abs, offset, limit)
 		if err != nil {
 			return ErrorResult("read: %v", err), nil
@@ -55,6 +58,46 @@ func HandleRead(deps *Deps) func(context.Context, mcp.CallToolRequest) (*mcp.Cal
 		deps.Metrics.ReadBytes(len(body))
 		return TextResult(body), nil
 	}
+}
+
+// readDescription is Read's tool description. With an outbox it also says
+// that Read reaches the files there.
+func readDescription(deps *Deps) string {
+	desc := "Read a file from the workspace. Returns cat -n style line-numbered text. " +
+		"PNG, JPEG, GIF and WebP images and WAV, MP3 and OGG audio (up to 5 MiB) come back whole as media instead " +
+		"(offset and limit do not apply), " +
+		"so you can look at an image or chart you made. In multi-workspace mode pass `workspace` to pick one."
+	if dir := deps.Outbox.Dir(); dir != "" {
+		desc += fmt.Sprintf(" Also reads the files in %s/, the ones shared with the person.", dir)
+	}
+	return desc
+}
+
+// filePathDescription describes the file_path argument of Read and Write.
+func filePathDescription(deps *Deps) string {
+	if dir := deps.Outbox.Dir(); dir != "" {
+		return fmt.Sprintf("Absolute or workspace-relative path, or %s/<name> for a file shared with the person.", dir)
+	}
+	return "Absolute or workspace-relative path."
+}
+
+// readAsMedia returns abs as an image or audio result when it is one. The
+// second result is false for anything Read returns as text.
+func readAsMedia(deps *Deps, abs string) (*mcp.CallToolResult, bool) {
+	kind, mime, err := detectMedia(abs)
+	if err != nil {
+		return ErrorResult("read: %v", err), true
+	}
+	if kind == mediaText {
+		return nil, false
+	}
+	res, n, err := readMediaResult(abs, kind, mime)
+	if err != nil {
+		return ErrorResult("read: %v", err), true
+	}
+	deps.Tracker.MarkRead(abs)
+	deps.Metrics.ReadBytes(n)
+	return res, true
 }
 
 func parseReadArgs(args map[string]any) (filePath string, offset, limit int, errRes *mcp.CallToolResult) {
@@ -74,11 +117,8 @@ func parseReadArgs(args map[string]any) (filePath string, offset, limit int, err
 }
 
 func resolveReadPath(ws *workspace.Workspace, deps *Deps, filePath string) (string, *mcp.CallToolResult) {
-	abs, err := ws.Resolve(filePath)
+	abs, err := resolveFilePath(ws, deps, filePath)
 	if err != nil {
-		if errors.Is(err, workspace.ErrOutsideWorkspace) {
-			deps.Metrics.PathViolation()
-		}
 		return "", ErrorResult("resolve path: %v", err)
 	}
 	info, err := os.Stat(abs)

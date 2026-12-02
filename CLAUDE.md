@@ -31,7 +31,7 @@ That's it. The PromptKit-side wiring (sandbox provider abstraction, capability r
 - **Conventional commits** (`feat:`, `fix:`, `chore:`, `ci:`, `docs:`).
 - **TDD by default**: failing test → minimal impl → green → commit. Bootstrap/scaffolding tasks are exempt.
 - **golangci-lint must pass** before commit.
-- **Path containment is non-negotiable**: every filesystem-touching tool resolves and validates paths against the workspace root before any I/O.
+- **Path containment is non-negotiable**: every filesystem-touching tool resolves and validates paths against the workspace root before any I/O. The one other root is the outbox (`internal/workspace/outbox.go`, `/outputs`), which is narrower still: only a top-level file directly in it, never a subdirectory or symlink. Anything written there is shared with the person, so nothing else may ever appear there, not even a temp file (stage it in a hidden subdirectory, as `stagingDir` does).
 - **Structured tool output**: tools return structured fields (e.g. `file:line:rule:message` for lint), not raw subprocess stdout dumps.
 - **Same MCP server across all eval methodologies**: do not fork the server for benchmark variants.
 

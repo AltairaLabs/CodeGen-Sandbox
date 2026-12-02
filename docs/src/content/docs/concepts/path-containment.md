@@ -58,6 +58,10 @@ func (t *ReadTracker) HasBeenRead(absPath string) bool
 
 Concurrent-safe. Per-sandbox lifetime (one registry per server instance, which matches the proposal's "one sandbox per session" model).
 
+## The outbox: a second, narrower root
+
+When the sandbox has an [outbox](/concepts/outbox/), an absolute path at or under it (`/outputs/...`) resolves against the outbox instead of the workspace. The outbox admits less than the workspace does: only a file directly inside it. The directory itself, anything in a subdirectory, and a symlink are refused with `ErrNotOutboxFile`, because none of them would be shared. Every other path, relative ones included, goes through `Workspace.Resolve` unchanged.
+
 ## What `Resolve` does NOT do
 
 - **Rate limiting.** If an agent makes millions of Read calls, Resolve won't slow it down.

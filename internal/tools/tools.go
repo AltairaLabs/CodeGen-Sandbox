@@ -57,6 +57,11 @@ type Deps struct {
 	// Nil-safe via receiver methods: handlers surface a clear "not
 	// configured" notice when absent.
 	CoverageIndex *CoverageIndex
+	// Outbox is the directory whose top-level files are shared with the
+	// person (Omnia mounts one at /outputs). Nil when the sandbox has none:
+	// a nil *workspace.Outbox owns no path, and the tools describe and
+	// behave exactly as they did before the outbox existed.
+	Outbox *workspace.Outbox
 }
 
 // ErrorResult wraps a user-visible message as an MCP error result.

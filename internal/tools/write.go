@@ -2,21 +2,19 @@ package tools
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
-	"github.com/altairalabs/codegen-sandbox/internal/workspace"
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
 // RegisterWrite registers the Write tool.
 func RegisterWrite(s ToolAdder, deps *Deps) {
 	tool := mcp.NewTool("Write",
-		mcp.WithDescription("Write a file. Overwriting an existing file requires a prior Read. In multi-workspace mode pass `workspace` to pick one."),
-		mcp.WithString("file_path", mcp.Required()),
+		mcp.WithDescription("Write a file. Overwriting an existing file requires a prior Read. In multi-workspace mode pass `workspace` to pick one."+outboxGuidance(deps)),
+		mcp.WithString("file_path", mcp.Required(), mcp.Description(filePathDescription(deps))),
 		mcp.WithString("content", mcp.Required()),
 		withWorkspaceArg(),
 	)
@@ -38,11 +36,8 @@ func HandleWrite(deps *Deps) func(context.Context, mcp.CallToolRequest) (*mcp.Ca
 			return errRes, nil
 		}
 
-		abs, err := ws.Resolve(filePath)
+		abs, err := resolveFilePath(ws, deps, filePath)
 		if err != nil {
-			if errors.Is(err, workspace.ErrOutsideWorkspace) {
-				deps.Metrics.PathViolation()
-			}
 			return ErrorResult("resolve path: %v", err), nil
 		}
 
@@ -54,7 +49,7 @@ func HandleWrite(deps *Deps) func(context.Context, mcp.CallToolRequest) (*mcp.Ca
 			return ErrorResult("mkdir: %v", err), nil
 		}
 
-		if err := atomicWrite(abs, []byte(content)); err != nil {
+		if err := writeFile(deps, abs, []byte(content)); err != nil {
 			return ErrorResult("write: %v", err), nil
 		}
 
@@ -90,8 +85,26 @@ func checkWriteTarget(deps *Deps, abs, filePath string) *mcp.CallToolResult {
 	return nil
 }
 
-func atomicWrite(abs string, data []byte) (err error) {
-	tmp := fmt.Sprintf("%s.tmp.%d.%d", abs, os.Getpid(), time.Now().UnixNano())
+// writeFile writes data to abs atomically. A file bound for the outbox is
+// staged in a private subdirectory of it, so its temp file is never a
+// top-level file there, which would be shared half-written.
+func writeFile(deps *Deps, abs string, data []byte) error {
+	dir, cleanup, err := stagingDir(deps, abs)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	return atomicWriteVia(dir, abs, data)
+}
+
+func atomicWrite(abs string, data []byte) error {
+	return atomicWriteVia(filepath.Dir(abs), abs, data)
+}
+
+// atomicWriteVia writes data to a temp file in tmpDir, which must be on
+// abs's filesystem, and renames it onto abs.
+func atomicWriteVia(tmpDir, abs string, data []byte) (err error) {
+	tmp := filepath.Join(tmpDir, fmt.Sprintf("%s.tmp.%d.%d", filepath.Base(abs), os.Getpid(), time.Now().UnixNano()))
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:gosec // path already contained by workspace
 	if err != nil {
 		return err

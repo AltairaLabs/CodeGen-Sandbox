@@ -17,6 +17,7 @@ codegen-sandbox -addr=<host:port> -workspace=<path>
 | `-api-addr` | `""` | HTTP listen address for the human-facing API (`/api/*`). Empty disables. |
 | `-metrics-addr` | `""` | HTTP listen address for the Prometheus `/metrics` endpoint. Empty disables. See [Metrics](/operations/metrics/). |
 | `-workspace` | `/workspace` | Absolute path to the agent's workspace root. Must exist and be a directory. |
+| `-outputs` | `/outputs` | The [outbox](/concepts/outbox/): top-level files written there are shared with the person. Used only when the directory exists at startup and the sandbox is not read-only. Empty disables it. |
 | `-secrets-dir` | `""` | Directory of one-file-per-secret mounts (e.g. a Kubernetes `Secret` volume). Empty string disables the file source. See the [`secret` tool](/tools/secret/). |
 
 ## Environment variables
