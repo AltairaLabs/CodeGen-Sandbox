@@ -75,6 +75,8 @@ type Config struct {
 	// PromptKit subagents dispatched to "explore the codebase and report
 	// back" — see #21 for the rationale.
 	ReadOnly bool
+	// OutboxDir is the outbox directory (see server.Config.OutboxDir).
+	OutboxDir string
 }
 
 // apiEnabled reports whether any human-facing API surface is requested.
@@ -274,12 +276,15 @@ func buildMCPServer(addr string, ws *workspace.Workspace, set *workspace.Set, cf
 		HealthTracker: h,
 		ReadOnly:      cfg.ReadOnly,
 		Workspaces:    set,
+		OutboxDir:     cfg.OutboxDir,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("server: %w", err)
 	}
 	if cfg.ReadOnly {
 		log.Printf("codegen-sandbox running in read-only mode (mutating tools not registered)")
+	} else if outbox := workspace.OpenOutbox(cfg.OutboxDir); outbox != nil {
+		log.Printf("codegen-sandbox outbox enabled (dir=%s): top-level files there are shared with the person", outbox.Dir())
 	}
 	// No WriteTimeout — SSE streams are long-lived.
 	return &http.Server{

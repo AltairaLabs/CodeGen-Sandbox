@@ -3,6 +3,8 @@ package tools
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -11,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/altairalabs/codegen-sandbox/internal/workspace"
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
@@ -63,13 +64,12 @@ func registerRenderMermaid(s ToolAdder, deps *Deps) {
 			"Render a Mermaid diagram source to SVG, PNG, or PDF via mmdc (mermaid-cli). "+
 				"Output format is inferred from the output_path extension (.svg / .png / .pdf). "+
 				"Runtime requires mmdc on PATH — the codegen-sandbox-tools-render feature "+
-				"layer provides it. Source is capped at 1 MiB, output at 10 MiB. Output is "+
-				"written to the workspace and left available for subsequent Read / download.",
+				"layer provides it. Source is capped at 1 MiB, output at 10 MiB. "+
+				renderOutputSentence(deps),
 		),
 		mcp.WithString("source", mcp.Required(),
 			mcp.Description("Mermaid diagram source (graph / sequenceDiagram / flowchart / etc.).")),
-		mcp.WithString("output_path", mcp.Required(),
-			mcp.Description("Workspace-relative output path. Extension selects format (.svg, .png, .pdf).")),
+		renderOutputPathArg(deps),
 		mcp.WithNumber("timeout",
 			mcp.Description(fmt.Sprintf("Timeout in seconds. Default %d, clamped to a maximum of %d.",
 				defaultRenderTimeoutSec, maxRenderTimeoutSec))),
@@ -83,18 +83,55 @@ func registerRenderDot(s ToolAdder, deps *Deps) {
 			"Render a Graphviz DOT source to SVG, PNG, or PDF via dot. "+
 				"Output format is inferred from the output_path extension (.svg / .png / .pdf). "+
 				"Runtime requires dot on PATH — the codegen-sandbox-tools-render feature "+
-				"layer provides it. Source is capped at 1 MiB, output at 10 MiB. Output is "+
-				"written to the workspace and left available for subsequent Read / download.",
+				"layer provides it. Source is capped at 1 MiB, output at 10 MiB. "+
+				renderOutputSentence(deps),
 		),
 		mcp.WithString("source", mcp.Required(),
 			mcp.Description("Graphviz DOT source (digraph / graph ... { ... }).")),
-		mcp.WithString("output_path", mcp.Required(),
-			mcp.Description("Workspace-relative output path. Extension selects format (.svg, .png, .pdf).")),
+		renderOutputPathArg(deps),
 		mcp.WithNumber("timeout",
 			mcp.Description(fmt.Sprintf("Timeout in seconds. Default %d, clamped to a maximum of %d.",
 				defaultRenderTimeoutSec, maxRenderTimeoutSec))),
 	)
 	s.AddTool(tool, handleRender(deps, renderKindDot))
+}
+
+// renderOutputSentence says where render output goes. With an outbox, an
+// omitted output_path lands there, shared with the person.
+func renderOutputSentence(deps *Deps) string {
+	if deps.Outbox.Dir() == "" {
+		return "Output is written to the workspace and left available for subsequent Read / download."
+	}
+	return fmt.Sprintf("Without output_path the diagram is written as a PNG to %s/, where the person sees it; "+
+		"pass a workspace-relative output_path to keep it private.", deps.Outbox.Dir()) + outboxGuidance(deps)
+}
+
+// renderOutputPathArg is the output_path argument: required without an
+// outbox, optional (defaulting into it) with one.
+func renderOutputPathArg(deps *Deps) mcp.ToolOption {
+	if dir := deps.Outbox.Dir(); dir != "" {
+		return mcp.WithString("output_path", mcp.Description(fmt.Sprintf(
+			"Output path, workspace-relative or %[1]s/<name>. Extension selects format (.svg, .png, .pdf). "+
+				"Default: a new PNG in %[1]s/.", dir)))
+	}
+	return mcp.WithString("output_path", mcp.Required(),
+		mcp.Description("Workspace-relative output path. Extension selects format (.svg, .png, .pdf)."))
+}
+
+// defaultRenderOutput names a fresh PNG in the outbox for a call that gave
+// no output_path, or "" when there is no outbox.
+func defaultRenderOutput(deps *Deps, kind renderKind) string {
+	dir := deps.Outbox.Dir()
+	if dir == "" {
+		return ""
+	}
+	var suffix [4]byte
+	_, _ = rand.Read(suffix[:])
+	name := "diagram"
+	if kind == renderKindDot {
+		name = "graph"
+	}
+	return filepath.Join(dir, fmt.Sprintf("%s-%s.png", name, hex.EncodeToString(suffix[:])))
 }
 
 type renderKind int
@@ -118,7 +155,7 @@ func handleRender(deps *Deps, kind renderKind) func(context.Context, mcp.CallToo
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args, _ := req.Params.Arguments.(map[string]any)
 
-		source, outputPath, timeoutSec, errRes := parseRenderArgs(args)
+		source, outputPath, timeoutSec, errRes := parseRenderArgs(args, defaultRenderOutput(deps, kind))
 		if errRes != nil {
 			return errRes, nil
 		}
@@ -131,28 +168,25 @@ func handleRender(deps *Deps, kind renderKind) func(context.Context, mcp.CallToo
 			return errRes, nil
 		}
 
-		execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
-		defer cancel()
-
-		runErr := runRenderSubprocess(execCtx, deps.Workspace.Root(), kind, source, format, absOut)
-		if runErr != nil {
-			_ = os.Remove(absOut)
-			if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-				return ErrorResult("%s: timed out after %ds", kind.toolName(), timeoutSec), nil
-			}
-			return ErrorResult("%s: %v", kind.toolName(), runErr), nil
-		}
-
-		info, err := os.Stat(absOut)
+		// In the outbox, render into a private staging directory and move
+		// the diagram into place only once it is complete and within the
+		// cap: a partial, failed or oversized file must never be visible
+		// there, and a failure must leave an earlier version untouched.
+		stageDir, cleanup, err := stagingDir(deps, absOut)
 		if err != nil {
-			return ErrorResult("%s: stat output: %v", kind.toolName(), err), nil
+			return ErrorResult("%s: %v", kind.toolName(), err), nil
 		}
-		if info.Size() > maxRenderOutputBytes {
-			_ = os.Remove(absOut)
-			return ErrorResult(
-				"%s: output %d bytes exceeds cap %d; reduce diagram complexity or use a lighter format",
-				kind.toolName(), info.Size(), maxRenderOutputBytes,
-			), nil
+		defer cleanup()
+		target := filepath.Join(stageDir, filepath.Base(absOut))
+
+		size, errRes := renderTo(ctx, deps, kind, source, format, target, timeoutSec)
+		if errRes != nil {
+			return errRes, nil
+		}
+		if target != absOut {
+			if err := os.Rename(target, absOut); err != nil {
+				return ErrorResult("%s: move output into place: %v", kind.toolName(), err), nil
+			}
 		}
 
 		// Render writes via a subprocess, not the Write tool's atomic path.
@@ -160,11 +194,42 @@ func handleRender(deps *Deps, kind renderKind) func(context.Context, mcp.CallToo
 		// without tripping the read-before-overwrite guard.
 		deps.Tracker.MarkRead(absOut)
 
-		return TextResult(fmt.Sprintf("wrote %d bytes to %s (%s)", info.Size(), outputPath, format)), nil
+		return TextResult(fmt.Sprintf("wrote %d bytes to %s (%s)", size, outputPath, format)), nil
 	}
 }
 
-func parseRenderArgs(args map[string]any) (source, outputPath string, timeoutSec int, errRes *mcp.CallToolResult) {
+// renderTo runs the renderer into target and enforces the output cap,
+// removing target on any failure. It returns the output's size.
+func renderTo(ctx context.Context, deps *Deps, kind renderKind, source, format, target string, timeoutSec int) (int64, *mcp.CallToolResult) {
+	execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+	defer cancel()
+
+	runErr := runRenderSubprocess(execCtx, deps.Workspace.Root(), filepath.Dir(target), kind, source, format, target)
+	if runErr != nil {
+		_ = os.Remove(target)
+		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+			return 0, ErrorResult("%s: timed out after %ds", kind.toolName(), timeoutSec)
+		}
+		return 0, ErrorResult("%s: %v", kind.toolName(), runErr)
+	}
+
+	info, err := os.Stat(target)
+	if err != nil {
+		return 0, ErrorResult("%s: stat output: %v", kind.toolName(), err)
+	}
+	if info.Size() > maxRenderOutputBytes {
+		_ = os.Remove(target)
+		return 0, ErrorResult(
+			"%s: output %d bytes exceeds cap %d; reduce diagram complexity or use a lighter format",
+			kind.toolName(), info.Size(), maxRenderOutputBytes,
+		)
+	}
+	return info.Size(), nil
+}
+
+// parseRenderArgs reads the arguments. defaultOutput stands in for an
+// omitted output_path; when it is "" too, output_path is required.
+func parseRenderArgs(args map[string]any, defaultOutput string) (source, outputPath string, timeoutSec int, errRes *mcp.CallToolResult) {
 	source, _ = args["source"].(string)
 	if source == "" {
 		return "", "", 0, ErrorResult("source is required")
@@ -173,6 +238,9 @@ func parseRenderArgs(args map[string]any) (source, outputPath string, timeoutSec
 		return "", "", 0, ErrorResult("source %d bytes exceeds cap %d", len(source), maxRenderSourceBytes)
 	}
 	outputPath, _ = args["output_path"].(string)
+	if outputPath == "" {
+		outputPath = defaultOutput
+	}
 	if outputPath == "" {
 		return "", "", 0, ErrorResult("output_path is required")
 	}
@@ -196,11 +264,8 @@ func inferRenderFormat(outputPath string) (string, *mcp.CallToolResult) {
 }
 
 func resolveRenderOutput(deps *Deps, outputPath string) (string, *mcp.CallToolResult) {
-	abs, err := deps.Workspace.Resolve(outputPath)
+	abs, err := resolveFilePath(deps.Workspace, deps, outputPath)
 	if err != nil {
-		if errors.Is(err, workspace.ErrOutsideWorkspace) {
-			deps.Metrics.PathViolation()
-		}
 		return "", ErrorResult("resolve path: %v", err)
 	}
 	if info, statErr := os.Stat(abs); statErr == nil && info.IsDir() {
@@ -212,10 +277,10 @@ func resolveRenderOutput(deps *Deps, outputPath string) (string, *mcp.CallToolRe
 	return abs, nil
 }
 
-func runRenderSubprocess(ctx context.Context, cwd string, kind renderKind, source, format, absOut string) error {
+func runRenderSubprocess(ctx context.Context, cwd, tmpDir string, kind renderKind, source, format, absOut string) error {
 	switch kind {
 	case renderKindMermaid:
-		return runMermaid(ctx, cwd, source, absOut)
+		return runMermaid(ctx, cwd, tmpDir, source, absOut)
 	case renderKindDot:
 		return runDot(ctx, cwd, source, format, absOut)
 	default:
@@ -223,17 +288,18 @@ func runRenderSubprocess(ctx context.Context, cwd string, kind renderKind, sourc
 	}
 }
 
-// runMermaid writes source to a temp file next to the output and invokes
-// mmdc. mmdc only accepts an input filename (no stdin mode), so a temp
-// file is unavoidable. It's placed next to the output so any agent-side
+// runMermaid writes source to a temp file in tmpDir and invokes mmdc. mmdc
+// only accepts an input filename (no stdin mode), so a temp file is
+// unavoidable. tmpDir is the output's directory, so any agent-side
 // .mermaidrc lookup rooted at the source directory finds the same config
-// the agent set up.
-func runMermaid(ctx context.Context, cwd, source, absOut string) error {
+// the agent set up. For outbox output it is the private staging directory
+// (see handleRender), so the temp source is never shared.
+func runMermaid(ctx context.Context, cwd, tmpDir, source, absOut string) error {
 	path, err := exec.LookPath("mmdc")
 	if err != nil {
 		return ErrMermaidCLIMissing
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(absOut), ".render-*.mmd")
+	tmp, err := os.CreateTemp(tmpDir, ".render-*.mmd")
 	if err != nil {
 		return fmt.Errorf("tempfile: %w", err)
 	}

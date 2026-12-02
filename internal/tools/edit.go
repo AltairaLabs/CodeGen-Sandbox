@@ -17,7 +17,7 @@ import (
 func RegisterEdit(s ToolAdder, deps *Deps) {
 	tool := mcp.NewTool("Edit",
 		mcp.WithDescription("Exact-string replace within a file. Requires a prior Read. On Go projects, lint findings for the edited file are appended to the success message as 'post-edit lint findings (N):' — best effort, silent on linter failure or absence. In multi-workspace mode pass `workspace` to pick one."),
-		mcp.WithString("file_path", mcp.Required()),
+		mcp.WithString("file_path", mcp.Required(), mcp.Description(filePathDescription(deps))),
 		mcp.WithString("old_string", mcp.Required()),
 		mcp.WithString("new_string", mcp.Required()),
 		mcp.WithBoolean("replace_all", mcp.Description("If true, replace every occurrence; default false.")),
@@ -56,7 +56,7 @@ func HandleEdit(deps *Deps) func(context.Context, mcp.CallToolRequest) (*mcp.Cal
 			return errRes, nil
 		}
 
-		if err := atomicWrite(abs, []byte(updated)); err != nil {
+		if err := writeFile(deps, abs, []byte(updated)); err != nil {
 			return ErrorResult("write: %v", err), nil
 		}
 		// Record bytes of the replacement text multiplied by the occurrence
@@ -65,6 +65,11 @@ func HandleEdit(deps *Deps) func(context.Context, mcp.CallToolRequest) (*mcp.Cal
 		// single and replace_all edits.
 		deps.Metrics.EditBytes(len(parsed.newStr) * count)
 		msg := fmt.Sprintf("replaced %d occurrence(s) in %s", count, parsed.filePath)
+		if deps.Outbox.Owns(abs) {
+			// An outbox file is not part of the project: no linter or
+			// formatter of the workspace applies to it.
+			return TextResult(msg), nil
+		}
 		if feedback := postEditLintFeedback(ctx, ws.Root(), abs); feedback != "" {
 			msg += "\n\n" + feedback
 		}
@@ -103,11 +108,8 @@ func parseEditArgs(args map[string]any) (*editArgs, *mcp.CallToolResult) {
 }
 
 func resolveEditTarget(ws *workspace.Workspace, deps *Deps, filePath string) (string, *mcp.CallToolResult) {
-	abs, err := ws.Resolve(filePath)
+	abs, err := resolveFilePath(ws, deps, filePath)
 	if err != nil {
-		if errors.Is(err, workspace.ErrOutsideWorkspace) {
-			deps.Metrics.PathViolation()
-		}
 		return "", ErrorResult("resolve path: %v", err)
 	}
 	info, err := os.Stat(abs)

@@ -46,6 +46,14 @@ type Config struct {
 	// to NewWithConfig. See #23 and docs/concepts/multi-workspace for
 	// the contract.
 	Workspaces *workspace.Set
+
+	// OutboxDir is where the orchestrator mounts the outbox, whose
+	// top-level files are shared with the person (Omnia: /outputs). When it
+	// names an existing directory, the file tools accept paths there, their
+	// descriptions tell the agent to put anything for the person in it, and
+	// the server instructions brief the same rule. Empty, or a directory
+	// that does not exist, leaves the sandbox as it was.
+	OutboxDir string
 }
 
 // Server is the codegen sandbox MCP server.
@@ -68,11 +76,17 @@ func New(ws *workspace.Workspace, m *metrics.Metrics) (*Server, error) {
 // NewWithConfig constructs a Server bound to the given workspace and config.
 // m may be nil; every *metrics.Metrics method is nil-safe.
 func NewWithConfig(ws *workspace.Workspace, m *metrics.Metrics, cfg Config) (*Server, error) {
-	mcpSrv := mcpserver.NewMCPServer(
-		"codegen-sandbox",
-		"0.1.0",
-		mcpserver.WithToolCapabilities(true),
-	)
+	outbox := workspace.OpenOutbox(cfg.OutboxDir)
+	if cfg.ReadOnly {
+		// Read-only mode registers no tool that can write a file, so there
+		// is nothing to put in the outbox and nothing to brief.
+		outbox = nil
+	}
+	opts := []mcpserver.ServerOption{mcpserver.WithToolCapabilities(true)}
+	if briefing := tools.OutboxBriefing(outbox.Dir()); briefing != "" {
+		opts = append(opts, mcpserver.WithInstructions(briefing))
+	}
+	mcpSrv := mcpserver.NewMCPServer("codegen-sandbox", "0.1.0", opts...)
 	s := &Server{
 		mcp:     mcpSrv,
 		ws:      ws,
@@ -97,6 +111,7 @@ func NewWithConfig(ws *workspace.Workspace, m *metrics.Metrics, cfg Config) (*Se
 		Secrets:       secrets.New(cfg.SecretsDir, os.Environ()),
 		Metrics:       m,
 		Health:        cfg.HealthTracker,
+		Outbox:        outbox,
 	}
 	registerToolsForMode(reg, deps, cfg.ReadOnly)
 	// Web tools (WebFetch / WebSearch) are NOT registered here. They are

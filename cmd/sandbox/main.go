@@ -9,6 +9,8 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/altairalabs/codegen-sandbox/internal/workspace"
 )
 
 func main() {
@@ -28,6 +30,7 @@ func main() {
 	devMode := flag.Bool("dev-mode", false, "trust-no-headers dev fallback: inject a placeholder identity when forwarded headers are absent")
 	secretsDir := flag.String("secrets-dir", "", "directory of one-file-per-secret mounts (e.g. k8s Secret volume). Empty disables the file source; CODEGEN_SANDBOX_SECRET_* env vars still work.")
 	readonly := flag.Bool("readonly", false, "scoped-exploration mode: register only read tools (Read, Glob, Grep, search_code, find_definition / find_references, snapshot_list / snapshot_diff, last_test_failures, tests_covering, secret). Mutating tools (Write, Edit, Bash, run_*, snapshot_create / snapshot_restore, rename_symbol, AST edits, render_*) are not registered, and tools/list reflects this.")
+	outputs := flag.String("outputs", workspace.DefaultOutboxDir, "outbox directory: top-level files written there are shared with the person (Omnia mounts one at /outputs). Used only when it exists; Read, Write, Edit and render_* then accept /outputs/<name> and their descriptions brief the agent to put anything for the person there. Empty disables it.")
 	flag.Parse()
 
 	// SIGINT for Ctrl-C; SIGTERM for docker stop and most orchestrators.
@@ -51,6 +54,7 @@ func main() {
 		SecretsDir:                  *secretsDir,
 		OTLPEndpoint:                *otlpEndpoint,
 		ReadOnly:                    *readonly,
+		OutboxDir:                   *outputs,
 	}); err != nil {
 		log.Fatal(err)
 	}
